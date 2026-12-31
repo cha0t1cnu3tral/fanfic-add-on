@@ -1,6 +1,10 @@
 import re
 from html.parser import HTMLParser
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from email.utils import parsedate_to_datetime
+from threading import Lock
+import time
 
 BASE = "https://archiveofourown.org/works/"
 FIELDS = ("fandom", "relationship", "character", "freeform", "rating", "category", "byline")
@@ -80,10 +84,51 @@ class Work(HTMLParser):
             self.parts.append((self.chapter or 1, kind, value))
 
 
+_downloadLock = Lock()
+_nextRequest = 0
+
+
+class RateLimit(Exception):
+    pass
+
+
+def retrySeconds(header):
+    if header:
+        try:
+            return max(1, int(header))
+        except ValueError:
+            try:
+                return max(1, parsedate_to_datetime(header).timestamp() - time.time())
+            except (ValueError, TypeError, OverflowError):
+                pass
+    return 300
+
+
+def download(url, limit):
+    global _nextRequest
+    request = Request(url, headers={
+        "User-Agent": "FanficReader/0.2.3 (NVDA accessibility add-on)",
+        "Accept": "text/html, application/xhtml+xml",
+    })
+    with _downloadLock:
+        if time.monotonic() < _nextRequest:
+            raise RateLimit()
+        try:
+            with urlopen(request, timeout=15) as response:
+                return response.read(limit).decode("utf8", "replace")
+        except HTTPError as error:
+            if error.code == 429:
+                _nextRequest = time.monotonic() + retrySeconds(error.headers.get("Retry-After"))
+                error.close()
+                raise RateLimit() from None
+            if error.code == 403:
+                _nextRequest = time.monotonic() + 300
+            raise
+
+
 def fetch(key, metadata=False):
     url = BASE + key + ("" if metadata else "?view_full_work=true")
-    with urlopen(url, timeout=15) as response:
-        html = response.read(500000 if metadata else 20000000).decode("utf8", "replace")
+    html = download(url, 500000 if metadata else 20000000)
     work = Work()
     work.feed(html)
     if metadata:

@@ -19,7 +19,7 @@ from scriptHandler import script, getLastScriptRepeatCount
 from speech.commands import CallbackCommand, RateCommand, PitchCommand
 from .browser import page
 from .history import History
-from .work import fetch, fromBrowser
+from .work import RateLimit, fetch, fromBrowser
 from synthDriverHandler import getSynth
 from .timing import Estimate, capture, features
 
@@ -115,6 +115,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         def run():
             try:
                 book = fetch(key)
+            except RateLimit:
+                reason = "AO3 requests paused. Try again later"
             except HTTPError as error:
                 reason = f"AO3 returned HTTP {error.code}"
             except (URLError, TimeoutError, OSError):
@@ -784,7 +786,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             elif book:
                 self.activate(key, book)
             else:
-                self.retryAt = time.monotonic() + 30
+                self.retryAt = time.monotonic() + 300
                 self.loadError += ". Open the chapter text in browse mode"
 
         self.network.submit(parse)
