@@ -148,8 +148,18 @@ def fromBrowser(text, title):
     work = Work()
     work.title = title
     work.restricted = True
+    work.partial = True
     inside = False
     chapter = 1
+    single = False
+    metadata = " ".join(text[:12000].split())
+    stats = re.search(r"Chapters:\s*([0-9,]+)/([0-9,?]+)", metadata, re.I)
+    if stats:
+        work.published = int(stats[1].replace(",", ""))
+        work.finished = stats[1] == stats[2]
+    words = re.search(r"Words:\s*([0-9,]+)", metadata, re.I)
+    if words:
+        work.totalWords = int(words[1].replace(",", ""))
     heading = None
     for raw in text.splitlines():
         line = " ".join(raw.split())
@@ -157,12 +167,16 @@ def fromBrowser(text, title):
             continue
         label = line.rstrip(":").casefold()
         match = re.fullmatch(r"Chapter (\d+)(?::\s*(.*))?", line, re.I)
-        if match:
+        if match and (not inside or match[2] is not None):
             chapter = int(match[1])
             heading = line
             inside = False
             continue
         if label in ("chapter text", "work text"):
+            if label == "work text":
+                single = True
+            elif not heading and work.parts:
+                chapter = work.chapter + 1
             inside = True
             if heading:
                 work.parts.append((chapter, "heading", heading))
@@ -172,8 +186,11 @@ def fromBrowser(text, title):
                      "chapter end notes", "chapter summary", "chapter actions", "work actions"):
             inside = False
             continue
+        if label == "chapter navigation":
+            inside = False
+            continue
         if label in ("actions", "kudos", "comments", "comment actions", "post comment", "add comment",
-                     "footer", "work navigation", "chapter navigation") or line.startswith("Comments ("):
+                     "footer", "work navigation") or line.startswith("Comments ("):
             if work.parts:
                 break
             continue
@@ -187,4 +204,9 @@ def fromBrowser(text, title):
                 work.finished = count[1] == count[2]
     if not any(kind == "body" for _, kind, _ in work.parts):
         raise ValueError("No chapter text in browse mode")
+    loaded = {n for n, kind, _ in work.parts if kind == "body"}
+    if work.published:
+        work.partial = len(loaded) != work.published or min(loaded) != 1 or max(loaded) != work.published
+    elif single and loaded == {1} and not heading and "chapter text" not in text.casefold():
+        work.partial = False
     return work

@@ -1,3 +1,4 @@
+import os
 import datetime as dt
 import json
 import re
@@ -66,6 +67,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.dialogOpen = False
         self.loadError = "Work unavailable"
         self.retryAt = 0
+        self.entireKey = None
         self.pageID = None
         self.request = 0
         self.pinned = False
@@ -77,6 +79,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.menu = wx.Menu()
         self.menuItem = self.tools.AppendSubMenu(self.menu, "Fanfic Reader")
         for label, action in (
+            ("Open entire work in browser", self.entireWork),
             ("Reading history", self.script_history), ("Follow browser", self.follow), ("Continue reading", self.resume),
             ("Recent updates", self.script_updates), ("Toggle subscription", self.script_subscribe),
             ("Reading stats", self.script_stats), ("Reading progress", self.script_progress),
@@ -210,7 +213,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.dirty = True
             ui.message("New chapter. " + r["title"])
 
+    def entireWork(self, event):
+        key = self.key or self.pending
+        if not key or not key.isdecimal():
+            ui.message("No active work")
+            return
+        try:
+            os.startfile("https://archiveofourown.org/works/" + key + "?view_full_work=true")
+        except OSError:
+            ui.message("Could not open browser")
+            return
+        self.stop()
+        self.request += 1
+        self.pinned = False
+        self.entireKey = key
+        self.waitedForFull = False
+        self.suppressed = self.pending = self.key = None
+
     def follow(self, event):
+        self.entireKey = None
         self.stop()
         self.request += 1
         self.pinned = False
@@ -236,6 +257,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.browser = obj
         changed = self.pageID != location
         self.pageID = location
+        if self.entireKey and key != self.entireKey:
+            self.entireKey = None
+        if self.entireKey == key and chapter:
+            return
         if key != self.pending or (changed and getattr(self.book, "restricted", False)):
             self.pending = key
             self.key = None
@@ -245,6 +270,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self.retryAt = 0
             if time.monotonic() >= self.retryAt:
                 self.retryAt = float("inf")
+                if (self.entireKey == key or self.library.get(key, {}).get("restricted")) and not chapter:
+                    self.loadError = "Entire work unavailable"
+                    self.visible(key)
+                    return
                 def loaded(book):
                     if self.pending == key and not self.pinned and not self.suppressed:
                         self.activate(key, book)
@@ -269,7 +298,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                    if kind == "body" and (value == body or len(value) >= 8 and value in body)]
         if len(matches) == 1 and matches[0] != self.record["pos"]:
             note = self.visit(matches[0])
-            if self.book.finished and matches[0] == self.book.lastBody:
+            if not self.book.partial and self.book.finished and matches[0] == self.book.lastBody:
                 self.record.update(status="Completed", completed=dt.date.today().isoformat())
             if note:
                 ui.message(note)
@@ -287,8 +316,33 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         else:
             self.record.pop("restricted", None)
             self.update(key, book)
-        self.record.update(length=sum(len(v.split()) for _, kind, v in book.parts if kind=="body"), title=book.title or key, tags=book.tags, count=book.chapter,
-                           finished=book.finished, accessed=dt.datetime.now().isoformat(timespec="seconds"))
+        r = self.record
+        book.partial = getattr(book, "partial", False)
+        if book.partial and not r.get("partial"):
+            r["fullMarks"] = r["marks"]
+        if book.partial:
+            r["marks"] = r.setdefault("localMarks", {}).setdefault(str(book.chapter), {})
+        elif r.get("partial"):
+            r["marks"] = r.pop("fullMarks", {})
+        r["partial"] = book.partial
+        if not book.partial:
+            r["length"] = sum(len(v.split()) for _, kind, v in book.parts if kind == "body")
+        elif getattr(book, "totalWords", 0):
+            r["length"] = book.totalWords
+        if not getattr(book, "restricted", False) or "tags" not in r:
+            r["tags"] = book.tags
+        if not book.partial or "title" not in r:
+            r["title"] = book.title or key
+        if not book.partial or book.published:
+            r.update(count=book.published or book.chapter, finished=book.finished)
+        else:
+            r.setdefault("finished", False)
+            r["count"] = max(r.get("count", 0), book.chapter)
+        r["accessed"] = dt.datetime.now().isoformat(timespec="seconds")
+        savedChapter = r.get("chapter")
+        savedParagraph = r.get("paragraph")
+        if book.partial:
+            r["pos"] = 0
         self.record["pos"] = max(0, min(self.record["pos"], len(book.parts)-1))
         self.record["chapter"] = book.parts[self.record["pos"]][0]
         self.offsets = []
@@ -301,6 +355,26 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             if kind == "body":
                 number += 1
             self.offsets.append(max(1, number))
+        if savedChapter and savedParagraph and (book.partial or r.get("browserPosition")):
+            for i, (ch, kind, _) in enumerate(book.parts):
+                if ch == savedChapter and kind == "body" and self.offsets[i] == savedParagraph:
+                    r.update(pos=i, chapter=ch)
+                    break
+        r["browserPosition"] = bool(getattr(book, "restricted", False))
+        if book.partial:
+            r.setdefault("localOffsets", {})[str(book.chapter)] = {
+                i: self.offsets[int(i)] for i in r["marks"] if int(i) < len(self.offsets)
+            }
+        else:
+            positions = {(str(ch), self.offsets[i]): str(i) for i, (ch, kind, _) in enumerate(book.parts)
+                         if kind == "body"}
+            for n, notes in r.get("localMarks", {}).items():
+                offsets = r.get("localOffsets", {}).get(n, {})
+                for local, note in list(notes.items()):
+                    target = positions.get((n, offsets.get(local)))
+                    if target is not None and target not in r["marks"]:
+                        r["marks"][target] = note
+                        del notes[local]
         self.record["paragraph"] = self.offsets[self.record["pos"]]
         self.lastLine = None
         self.last = 0
@@ -377,7 +451,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                         intro.extend(", ".join(tags) for tags in self.book.tags.values())
                     if cfg["Work summary"]:
                         intro.append(self.book.summary)
-                    if cfg["Work time"]:
+                    if cfg["Work time"] and not self.book.partial:
                         intro.append(duration(sum(self.partTime(estimate, i) for i in range(len(parts)))))
                 if cfg["Chapter numbers"]:
                     intro.append(f"Chapter {chapter}")
@@ -389,6 +463,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             index += 1
         else:
             self.playing = False
+            if self.book.partial:
+                ui.message("End of loaded chapter")
+                return
             if self.book.finished:
                 self.record.update(status="Completed", completed=dt.date.today().isoformat())
             if cfg["Announce latest chapter"]:
@@ -669,6 +746,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         pos = str(record["pos"] if index is None else index)
         def mark(note):
             record["marks"][pos] = note
+            if record.get("partial"):
+                record["localOffsets"][str(self.book.chapter)][pos] = self.offsets[int(pos)]
             self.dirty = True
         self.prompt("Note", "Mark", mark)
 
@@ -697,6 +776,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         times = [self.partTime(estimate, i) for i in range(len(self.book.parts))]
         total = sum(times) or 1
         read = total if self.record["status"] == "Completed" else sum(times[:self.record["pos"]])
+        if self.book.partial:
+            return f"Chapter {self.book.chapter} only. {duration(total-read)} left, {round(read*100/total)} percent of chapter"
         return f"{duration(total-read)} left, {duration(read)} of {duration(total)} read, {round(read*100/total)} percent"
 
     @script(gesture="kb:NVDA+shift+p", description="Reading progress")
@@ -784,7 +865,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             if self.browser is not browser:
                 self.retryAt = 0
             elif book:
+                if book.partial and self.entireKey == key and not getattr(self, "waitedForFull", False):
+                    self.waitedForFull = True
+                    self.retryAt = time.monotonic() + 3
+                    return
+                self.entireKey = None
                 self.activate(key, book)
+                if book.partial:
+                    ui.message("Chapter only. Open entire work in browser")
             else:
                 self.retryAt = time.monotonic() + 300
                 self.loadError += ". Open the chapter text in browse mode"
