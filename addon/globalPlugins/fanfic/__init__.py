@@ -15,6 +15,7 @@ import ui
 import wx
 from scriptHandler import script, getLastScriptRepeatCount
 from speech.commands import CallbackCommand, RateCommand, PitchCommand
+from .history import History
 from .work import Work, fetch
 from synthDriverHandler import getSynth
 from .timing import Estimate, capture, features
@@ -48,20 +49,40 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         except FileNotFoundError:
             self.data = {}
         self.library = self.data.setdefault("works", {})
-        self.settings = self.data.setdefault("settings", dict(OPTIONS, skip=15, rate=0, pitch=0))
+        self.settings = self.data.setdefault("settings", {})
+        for option, default in dict(OPTIONS, skip=15, rate=0, pitch=0).items():
+            self.settings.setdefault(option, default)
         self.days = self.data.setdefault("days", {})
         self.profiles = self.data.setdefault("speechTiming", {})
         self.sample = None
         self.pauseHook = getattr(speech, "post_speechPaused", None)
         if self.pauseHook is not None:
             self.pauseHook.register(self.invalidate)
+        self.checking = set()
         self.timer = wx.CallLater(1000, self.tick)
-        self.items = []
-        for label, action in (("Continue reading", self.resume), ("Fanfic settings", self.configure)):
-            menu = gui.mainFrame.sysTrayIcon.toolsMenu
-            item = menu.Append(wx.ID_ANY, label)
-            menu.Bind(wx.EVT_MENU, action, item)
-            self.items.append(item)
+        self.dialogOpen = False
+        self.request = 0
+        self.pinned = False
+        self.suppressed = None
+        self.session = 0
+        self.network = ThreadPoolExecutor(2)
+        self.updatesPool = ThreadPoolExecutor(1)
+        self.tools = gui.mainFrame.sysTrayIcon.toolsMenu
+        self.menu = wx.Menu()
+        self.menuItem = self.tools.AppendSubMenu(self.menu, "Fanfic Reader")
+        for label, action in (
+            ("Reading history", self.script_history), ("Follow browser", self.follow), ("Continue reading", self.resume),
+            ("Recent updates", self.script_updates), ("Toggle subscription", self.script_subscribe),
+            ("Reading stats", self.script_stats), ("Reading progress", self.script_progress),
+            ("Play or pause", self.script_play), ("Resume work", self.script_jump),
+            ("Choose chapter", self.chapters), ("Rewind", lambda e: self.skipBy(-1)),
+            ("Fast forward", lambda e: self.skipBy(1)), ("Sleep timer", self.script_timer),
+            ("Decrease timer", lambda e: self.adjustBy(-1)), ("Increase timer", lambda e: self.adjustBy(1)),
+            ("Mark position", self.addMark), ("Marks", self.listMarks),
+            ("Search work", self.script_search), ("Settings", self.configure),
+        ):
+            item = self.menu.Append(wx.ID_ANY, label)
+            self.menu.Bind(wx.EVT_MENU, lambda event, fn=action: wx.CallAfter(fn, None), item)
         self.check = 0
 
     def save(self):
@@ -77,13 +98,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if hasattr(self, "markTimer"):
             self.markTimer.Stop()
         self.stop()
-        for item in self.items:
-            gui.mainFrame.sysTrayIcon.toolsMenu.DestroyItem(item)
+        self.tools.DestroyItem(self.menuItem)
+        self.network.shutdown(wait=False, cancel_futures=True)
+        self.updatesPool.shutdown(wait=False, cancel_futures=True)
         self.pool.submit(self.save)
         self.pool.shutdown(wait=False)
         super().terminate()
 
-    def load(self, key, action, quiet=False):
+    def load(self, key, action, quiet=False, browserFallback=False):
         def run():
             try:
                 book = fetch(key)
@@ -97,12 +119,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 return
             if book:
                 action(book)
-            elif quiet and self.pending == key and not self.key and hasattr(self, "browser"):
+            elif browserFallback and not self.suppressed and self.pending == key and not self.key and hasattr(self, "browser"):
                 self.visible(key)
             elif not quiet:
                 ui.message("Work unavailable")
 
-        self.pool.submit(run)
+        self.network.submit(run)
 
     def tick(self):
         if not self.alive:
@@ -113,44 +135,76 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 self.deadline = 0
                 self.stop()
                 ui.message("Sleep timer ended")
-            if self.dirty:
+            if self.dirty and (not hasattr(self, "saving") or self.saving.done()):
                 self.dirty = False
                 payload = json.dumps(self.data, ensure_ascii=False)
-                self.pool.submit(self.write, payload)
+                self.saving = self.pool.submit(self.write, payload)
             if now >= self.check:
                 self.check = now + 3600
                 for key, record in list(self.library.items()):
-                    if record.get("subscribe"):
-                        self.load(key, lambda book, k=key: self.update(k, book), True)
-            if not self.playing:
+                    if record.get("subscribe") and not record.get("restricted"):
+                        self.checkUpdate(key)
+            if not self.playing and not self.dialogOpen:
                 self.observe()
         finally:
             if self.alive:
-                self.timer.Start(1000)
+                self.timer = wx.CallLater(1000, self.tick)
 
     def write(self, payload):
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(payload, encoding="utf8")
         tmp.replace(self.path)
 
+    def checkUpdate(self, key):
+        if key in self.checking:
+            return
+        self.checking.add(key)
+        def run():
+            try:
+                book = fetch(key, metadata=True)
+            except Exception:
+                book = None
+            wx.CallAfter(done, book)
+
+        def done(book):
+            self.checking.discard(key)
+            if self.alive and book:
+                self.update(key, book)
+
+        self.updatesPool.submit(run)
+
     def update(self, key, book):
         r = self.library.get(key)
         if r and r.get("subscribe") and book.chapter > r["count"]:
-            r["update"] = r["count"] + 1
+            r.setdefault("update", r["count"] + 1)
+            r["updated"] = dt.datetime.now().isoformat(timespec="seconds")
             r["count"] = book.chapter
+            r["finished"] = book.finished
             self.dirty = True
             ui.message("New chapter. " + r["title"])
 
+    def follow(self, event):
+        self.stop()
+        self.request += 1
+        self.pinned = False
+        self.suppressed = self.pending = self.key = None
+        self.observe()
+
     def observe(self):
+        if self.pinned:
+            return
         try:
             obj = api.getFocusObject().treeInterceptor
             root = obj.rootNVDAObject
             url = getattr(obj, "documentURL", None) or root.value
             match = re.match(r"https?://archiveofourown\.org/works/(\d+)(?:/chapters/(\d+))?(?:[/?#]|$)", url or "")
             if not match:
-                self.pending = self.key = None
+                self.suppressed = self.pending = self.key = None
                 return
             key, chapter = match.groups()
+            if key == self.suppressed:
+                return
+            self.suppressed = None
             caret = obj.makeTextInfo(textInfos.POSITION_CARET)
             line = caret.copy()
             line.expand(textInfos.UNIT_LINE)
@@ -161,14 +215,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.pending = key
             self.key = None
             self.browser = obj
-            self.load(key, lambda book: self.activate(key, book) if self.pending == key else None, True)
+            self.load(key, lambda book: self.activate(key, book) if self.pending == key and not self.pinned and not self.suppressed else None, True, browserFallback=True)
             return
-        if self.key != key or not value or len(value) < 8:
+        if self.key != key or not value:
             return
+        if self.record["status"] == "Abandoned":
+            return
+        if self.lastLine == value:
+            return
+        self.lastLine = value
         matches = [i for i, (_, kind, body) in enumerate(self.book.parts)
-                   if kind == "body" and value in body]
+                   if kind == "body" and (value == body or len(value) >= 8 and value in body)]
         if len(matches) == 1 and matches[0] != self.record["pos"]:
             note = self.visit(matches[0])
+            if self.book.finished and matches[0] == self.book.lastBody:
+                self.record.update(status="Completed", completed=dt.date.today().isoformat())
             if note:
                 ui.message(note)
 
@@ -176,23 +237,47 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.stop()
         self.key = self.pending = key
         self.book = book
+        book.lastBody = max(i for i, part in enumerate(book.parts) if part[1] == "body")
         today = dt.date.today().isoformat()
         self.record = self.library.setdefault(key, dict(start=today, pos=0, words=0, seconds=0,
             marks={}, chapters=[], status="Reading", rereads=0))
-        self.record.update(title=book.title or key, tags=book.tags, count=book.chapter,
+        if getattr(book, "restricted", False):
+            self.record["restricted"] = True
+        else:
+            self.record.pop("restricted", None)
+            self.update(key, book)
+        self.record.update(length=sum(len(v.split()) for _, kind, v in book.parts if kind=="body"), title=book.title or key, tags=book.tags, count=book.chapter,
                            finished=book.finished, accessed=dt.datetime.now().isoformat(timespec="seconds"))
-        self.record["pos"] = min(self.record["pos"], len(book.parts)-1)
+        self.record["pos"] = max(0, min(self.record["pos"], len(book.parts)-1))
+        self.record["chapter"] = book.parts[self.record["pos"]][0]
+        self.offsets = []
+        number = 0
+        previous = None
+        for chapter, kind, _ in book.parts:
+            if chapter != previous:
+                number = 0
+                previous = chapter
+            if kind == "body":
+                number += 1
+            self.offsets.append(max(1, number))
+        self.record["paragraph"] = self.offsets[self.record["pos"]]
+        self.lastLine = None
         self.last = 0
+        self.session = 0
         self.dirty = True
 
     def visit(self, index):
         r = self.record
         chapter, kind, value = self.book.parts[index]
-        r.update(pos=index, chapter=chapter, accessed=dt.datetime.now().isoformat(timespec="seconds"))
+        r.update(pos=index, chapter=chapter, paragraph=self.offsets[index], accessed=dt.datetime.now().isoformat(timespec="seconds"))
         now = time.monotonic()
         if 0 < now - self.last < 90:
-            r["seconds"] += now - self.last
+            elapsed = now - self.last
+            self.session += elapsed
+            self.data["longestSession"] = max(self.session, self.data.get("longestSession", 0))
+            r["seconds"] += elapsed
         else:
+            self.session = 0
             self.data["sessions"] = self.data.get("sessions", 0) + 1
         self.last = now
         if kind == "body":
@@ -203,11 +288,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             if chapter not in r["chapters"]:
                 r["chapters"].append(chapter)
         self.dirty = True
-        return r["marks"].get(str(index), "")
+        return r["marks"].get(str(index), "") or ("Mark" if str(index) in r["marks"] else "")
 
     def stop(self):
         self.invalidate()
         self.token += 1
+        self.last = 0
         if self.playing:
             self.playing = False
             speech.cancelSpeech()
@@ -241,7 +327,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             chapter, kind, value = parts[index]
             if index == 0 or chapter != parts[index-1][0]:
                 if boundary and cfg["Pause between chapters"]:
-                    self.record["pos"] = index
+                    self.record.update(pos=index, chapter=chapter, paragraph=self.offsets[index])
                     self.playing = False
                     self.dirty = True
                     return
@@ -268,6 +354,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 ui.message("Latest chapter reached")
             self.dirty = True
             return
+        if self.record["status"] == "Completed" and index == 0:
+            self.record["rereads"] += 1
         self.record["status"] = "Reading"
         self.playing = True
         token = self.token
@@ -307,8 +395,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     def script_skip(self, gesture):
         if not self.ready():
             return
+        self.skipBy(1 if gesture.mainKeyName.lower() == "rightarrow" else -1)
+
+    def skipBy(self, direction):
+        if not self.ready():
+            return
         self.stop()
-        direction = 1 if gesture.mainKeyName.lower() == "rightarrow" else -1
         i = self.record["pos"]
         left = self.settings["skip"]
         estimate = self.estimate()
@@ -327,7 +419,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if not self.deadline:
             gesture.send()
             return
-        self.deadline += 300 if gesture.mainKeyName.lower() == "rightarrow" else -300
+        self.adjustBy(1 if gesture.mainKeyName.lower() == "rightarrow" else -1)
+
+    def adjustBy(self, direction):
+        if not self.deadline:
+            ui.message("Timer off")
+            return
+        self.deadline += 300 * direction
         ui.message(duration(max(0, self.deadline-time.monotonic())))
 
     def dialog(self, title):
@@ -346,11 +444,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def show(self, d):
         d.Fit()
+        self.dialogOpen = True
         gui.mainFrame.prePopup()
         try:
             d.ShowModal()
         finally:
             d.Destroy()
+            self.dialogOpen = False
             gui.mainFrame.postPopup()
 
     def choose(self, title, rows, action, delete=None):
@@ -395,56 +495,95 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.button(d, "Save", apply)
         self.show(d)
 
-    def openWork(self, key, update=False):
+    def openWork(self, key, update=False, action="Open"):
         self.stop()
-        self.pending = key
+        self.request += 1
+        request = self.request
         def start(book):
-            if key != self.pending or key not in self.library:
+            if request != self.request or key not in self.library:
                 return
+            self.pinned = True
             self.activate(key, book)
             r = self.record
+            if action == "Choose chapter":
+                self.chapters(None)
+                return
             if update:
-                chapter = r.pop("update", 1)
-                r["pos"] = next((i for i, p in enumerate(book.parts) if p[0] == chapter), 0)
-            elif r["status"] == "Completed":
-                r["rereads"] += 1
+                chapter = r.get("update")
+                pos = next((i for i, p in enumerate(book.parts) if p[0] == chapter), None)
+                if pos is None:
+                    ui.message("Chapter unavailable")
+                    return
+                r.pop("update", None)
+                r["pos"] = pos
+            elif action == "Start over" or r["status"] == "Completed":
+                if r["status"] == "Completed":
+                    r["rereads"] += 1
                 r.update(pos=0, status="Reading")
             self.play(r["pos"])
-        self.load(key, start)
+        if key == self.key and getattr(self.book, "restricted", False):
+            start(self.book)
+        else:
+            self.load(key, start)
+
+    def chapters(self, event):
+        if not self.ready():
+            return
+        rows = {}
+        for i, (chapter, kind, value) in enumerate(self.book.parts):
+            rows.setdefault(chapter, [f"Chapter {chapter}", i])
+            if kind == "heading":
+                rows[chapter][0] = value
+        self.choose("Chapters", list(rows.values()), self.jump)
 
     def delete(self, key):
-        if key == self.pending:
+        self.request += 1
+        if key == self.key or key == self.pending:
             self.stop()
-            self.key = None
+            self.key = self.book = None
+            self.pinned = False
+            self.suppressed = key
+            self.pending = None
         self.library.pop(key, None)
         self.dirty = True
 
-    def listing(self, title, include, delete=None):
-        rows = [(r["title"] + ", " + r["status"], k)
-                for k, r in sorted(self.library.items(), key=lambda x: x[1]["accessed"], reverse=True) if include(r)]
-        self.choose(title, rows, lambda k: self.openWork(k, title == "Updates"), delete)
+    def listing(self, title):
+        if self.library:
+            self.show(History(self, title))
+        else:
+            ui.message("No items")
 
     def resume(self, event):
-        self.listing("Continue reading", lambda r: r["status"] == "Reading")
+        self.listing("Continue reading")
 
     @script(gesture="kb:NVDA+h", description="Reading history")
     def script_history(self, gesture):
-        wx.CallAfter(self.listing, "Reading history", lambda r: True, self.delete)
+        wx.CallAfter(self.listing, "Reading history")
 
     @script(gesture="kb:NVDA+i", description="Recent updates")
     def script_updates(self, gesture):
-        wx.CallAfter(self.listing, "Updates", lambda r: r.get("update"))
+        wx.CallAfter(self.listing, "Updates")
 
     @script(gesture="kb:NVDA+e", description="Toggle subscription")
     def script_subscribe(self, gesture):
         if self.ready():
-            r = self.record
-            if r["finished"] and not r.get("subscribe"):
-                ui.message("Work finished")
-                return
-            r["subscribe"] = not r.get("subscribe")
-            self.dirty = True
-            ui.message("Subscribed" if r["subscribe"] else "Unsubscribed")
+            self.toggle(self.key)
+
+    def toggle(self, key):
+        r = self.library[key]
+        if r.get("restricted") and not r.get("subscribe"):
+            ui.message("Updates unavailable for this work")
+            return
+        if r["finished"] and not r.get("subscribe"):
+            ui.message("Work finished")
+            return
+        r["subscribe"] = not r.get("subscribe")
+        if not r["subscribe"]:
+            r.pop("update", None)
+        if r["subscribe"]:
+            self.checkUpdate(key)
+        self.dirty = True
+        ui.message("Subscribed" if r["subscribe"] else "Unsubscribed")
 
     def jump(self, index):
         self.stop()
@@ -467,20 +606,33 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     @script(gesture="kb:NVDA+f3", description="Mark position or list marks")
     def script_mark(self, gesture):
-        if not self.ready():
-            return
-        marks = self.record["marks"]
-        pos = str(self.record["pos"])
         if getLastScriptRepeatCount():
             if hasattr(self, "markTimer"):
                 self.markTimer.Stop()
-            rows = [(f"{int(i)+1} {note}", int(i)) for i, note in marks.items() if int(i)<len(self.book.parts)]
-            wx.CallAfter(self.choose, "Marks", sorted(rows, key=lambda x: x[1]), self.jump)
-        else:
-            def mark(note):
-                marks[pos] = note
-                self.dirty = True
-            self.markTimer = wx.CallLater(550, self.prompt, "Note", "Mark", mark)
+            wx.CallAfter(self.listMarks, None)
+        elif self.ready():
+            self.markTimer = wx.CallLater(550, self.addMark, None, self.key, self.record["pos"])
+
+    def addMark(self, event, key=None, index=None):
+        if not self.ready() or key and key != self.key:
+            return
+        record = self.record
+        pos = str(record["pos"] if index is None else index)
+        def mark(note):
+            record["marks"][pos] = note
+            self.dirty = True
+        self.prompt("Note", "Mark", mark)
+
+    def listMarks(self, event):
+        if not self.ready():
+            return
+        marks = self.record["marks"]
+        rows = [(f"Chapter {self.book.parts[int(i)][0]}, {int(i)+1} {note}", int(i))
+                for i, note in marks.items() if int(i)<len(self.book.parts)]
+        def remove(index):
+            marks.pop(str(index), None)
+            self.dirty = True
+        self.choose("Marks", sorted(rows, key=lambda x:x[1]), self.jump, remove)
 
     @script(gesture="kb:NVDA+control+f", description="Search work")
     def script_search(self, gesture):
@@ -535,7 +687,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                  f"Started {len(records)}", f"Completed {len(completed)}", duration(seconds),
                  f"Average session {duration(seconds/max(1,self.data.get('sessions',0)))}",
                  f"Words per minute {round(words*60/max(1,seconds))}",
-                 "Longest completed " + max(completed, key=lambda r:r["words"], default={"title":"-"})["title"]]
+                 "Longest completed " + max(completed, key=lambda r:r.get("length", r["words"]), default={"title":"-"})["title"]]
         today = dt.date.today()
         for name, start in (("Today", today), ("Week", today-dt.timedelta(days=today.weekday())),
                             ("Month", today.replace(day=1)), ("Year", today.replace(month=1,day=1))):
@@ -544,6 +696,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         while (today-dt.timedelta(days=streak)).isoformat() in self.days:
             streak += 1
         lines.append(f"Streak {streak}")
+        lines.append("Longest session " + duration(self.data.get("longestSession", 0)))
         lines.append(f"Abandoned {sum(r['status']=='Abandoned' for r in records)}")
         if records:
             pct = round(100*sum(r["finished"] for r in records)/len(records))
@@ -564,6 +717,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             if not end:
                 return
             book = Work()
+            book.restricted = True
             book.title = self.browser.rootNVDAObject.name
             book.chapter = 1
             book.parts = [(1, "body", line) for line in lines[start+1:end]]
