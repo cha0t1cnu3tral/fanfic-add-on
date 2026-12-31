@@ -1,0 +1,534 @@
+import datetime as dt
+import json
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import api
+import globalPluginHandler
+import globalVars
+import gui
+import speech
+import textInfos
+import ui
+import wx
+from scriptHandler import script, getLastScriptRepeatCount
+from speech.commands import CallbackCommand, RateCommand, PitchCommand
+from .work import Work, fetch
+
+OPTIONS = {
+    "Chapter numbers": True, "Chapter titles": True, "Author notes": True,
+    "Work summary": False, "Work metadata": False, "Chapter time": False,
+    "Work time": False, "Pause between chapters": False, "Announce latest chapter": True,
+}
+
+
+def duration(seconds):
+    h, m = divmod(round(seconds / 60), 60)
+    return (f"{h} hours " if h else "") + f"{m} minutes"
+
+
+class GlobalPlugin(globalPluginHandler.GlobalPlugin):
+    scriptCategory = "Fanfic Reader"
+
+    def __init__(self):
+        super().__init__()
+        self.path = Path(globalVars.appArgs.configPath) / "fanfic.json"
+        self.pool = ThreadPoolExecutor(1)
+        self.alive = True
+        self.key = self.book = self.pending = None
+        self.playing = False
+        self.token = self.deadline = self.last = 0
+        self.dirty = False
+        try:
+            self.data = json.loads(self.path.read_text(encoding="utf8"))
+        except FileNotFoundError:
+            self.data = {}
+        self.library = self.data.setdefault("works", {})
+        self.settings = self.data.setdefault("settings", dict(OPTIONS, skip=15, rate=0, pitch=0))
+        self.days = self.data.setdefault("days", {})
+        self.timer = wx.CallLater(1000, self.tick)
+        self.items = []
+        for label, action in (("Continue reading", self.resume), ("Fanfic settings", self.configure)):
+            menu = gui.mainFrame.sysTrayIcon.toolsMenu
+            item = menu.Append(wx.ID_ANY, label)
+            menu.Bind(wx.EVT_MENU, action, item)
+            self.items.append(item)
+        self.check = 0
+
+    def save(self):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf8")
+        tmp.replace(self.path)
+
+    def terminate(self):
+        self.alive = False
+        self.timer.Stop()
+        if hasattr(self, "markTimer"):
+            self.markTimer.Stop()
+        self.stop()
+        for item in self.items:
+            gui.mainFrame.sysTrayIcon.toolsMenu.DestroyItem(item)
+        self.pool.submit(self.save)
+        self.pool.shutdown(wait=False)
+        super().terminate()
+
+    def load(self, key, action, quiet=False):
+        def run():
+            try:
+                book = fetch(key)
+            except Exception as error:
+                book = None
+            wx.CallAfter(done, book)
+
+        def done(book):
+            if not self.alive:
+                return
+            if book:
+                action(book)
+            elif quiet and self.pending == key and not self.key and hasattr(self, "browser"):
+                self.visible(key)
+            elif not quiet:
+                ui.message("Work unavailable")
+
+        self.pool.submit(run)
+
+    def tick(self):
+        if not self.alive:
+            return
+        try:
+            now = time.monotonic()
+            if self.deadline and now >= self.deadline:
+                self.deadline = 0
+                self.stop()
+                ui.message("Sleep timer ended")
+            if self.dirty:
+                self.dirty = False
+                payload = json.dumps(self.data, ensure_ascii=False)
+                self.pool.submit(self.write, payload)
+            if now >= self.check:
+                self.check = now + 3600
+                for key, record in list(self.library.items()):
+                    if record.get("subscribe"):
+                        self.load(key, lambda book, k=key: self.update(k, book), True)
+            if not self.playing:
+                self.observe()
+        finally:
+            if self.alive:
+                self.timer.Start(1000)
+
+    def write(self, payload):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(payload, encoding="utf8")
+        tmp.replace(self.path)
+
+    def update(self, key, book):
+        r = self.library.get(key)
+        if r and r.get("subscribe") and book.chapter > r["count"]:
+            r["update"] = r["count"] + 1
+            r["count"] = book.chapter
+            self.dirty = True
+            ui.message("New chapter. " + r["title"])
+
+    def observe(self):
+        try:
+            obj = api.getFocusObject().treeInterceptor
+            root = obj.rootNVDAObject
+            url = getattr(obj, "documentURL", None) or root.value
+            match = re.match(r"https?://archiveofourown\.org/works/(\d+)(?:/chapters/(\d+))?(?:[/?#]|$)", url or "")
+            if not match:
+                self.pending = self.key = None
+                return
+            key, chapter = match.groups()
+            caret = obj.makeTextInfo(textInfos.POSITION_CARET)
+            line = caret.copy()
+            line.expand(textInfos.UNIT_LINE)
+            value = " ".join(line.text.split())
+        except Exception:
+            return
+        if key != self.pending:
+            self.pending = key
+            self.key = None
+            self.browser = obj
+            self.load(key, lambda book: self.activate(key, book) if self.pending == key else None, True)
+            return
+        if self.key != key or not value or len(value) < 8:
+            return
+        matches = [i for i, (_, kind, body) in enumerate(self.book.parts)
+                   if kind == "body" and value in body]
+        if len(matches) == 1 and matches[0] != self.record["pos"]:
+            note = self.visit(matches[0])
+            if note:
+                ui.message(note)
+
+    def activate(self, key, book):
+        self.stop()
+        self.key = self.pending = key
+        self.book = book
+        today = dt.date.today().isoformat()
+        self.record = self.library.setdefault(key, dict(start=today, pos=0, words=0, seconds=0,
+            marks={}, chapters=[], status="Reading", rereads=0))
+        self.record.update(title=book.title or key, tags=book.tags, count=book.chapter,
+                           finished=book.finished, accessed=dt.datetime.now().isoformat(timespec="seconds"))
+        self.record["pos"] = min(self.record["pos"], len(book.parts)-1)
+        self.last = 0
+        self.dirty = True
+
+    def visit(self, index):
+        r = self.record
+        chapter, kind, value = self.book.parts[index]
+        r.update(pos=index, chapter=chapter, accessed=dt.datetime.now().isoformat(timespec="seconds"))
+        now = time.monotonic()
+        if 0 < now - self.last < 90:
+            r["seconds"] += now - self.last
+        else:
+            self.data["sessions"] = self.data.get("sessions", 0) + 1
+        self.last = now
+        if kind == "body":
+            words = len(value.split())
+            r["words"] += words
+            day = dt.date.today().isoformat()
+            self.days[day] = self.days.get(day, 0) + words
+            if chapter not in r["chapters"]:
+                r["chapters"].append(chapter)
+        self.dirty = True
+        return r["marks"].get(str(index), "")
+
+    def stop(self):
+        self.token += 1
+        if self.playing:
+            self.playing = False
+            speech.cancelSpeech()
+
+    def seconds(self, value):
+        return (len(value.split()) * .29 + len(value) * .008 + len(re.findall(r"[.,!?;:]", value)) * .12) / (1 + self.settings["rate"]/100)
+
+    def play(self, index, boundary=False):
+        parts = self.book.parts
+        cfg = self.settings
+        intro = []
+        while index < len(parts):
+            chapter, kind, value = parts[index]
+            if index == 0 or chapter != parts[index-1][0]:
+                if boundary and cfg["Pause between chapters"]:
+                    self.record["pos"] = index
+                    self.playing = False
+                    self.dirty = True
+                    return
+                if index == 0:
+                    if cfg["Work metadata"]:
+                        intro.extend(", ".join(tags) for tags in self.book.tags.values())
+                    if cfg["Work summary"]:
+                        intro.append(self.book.summary)
+                    if cfg["Work time"]:
+                        intro.append(duration(sum(self.seconds(p[2]) for p in parts)))
+                if cfg["Chapter numbers"]:
+                    intro.append(f"Chapter {chapter}")
+                if cfg["Chapter time"]:
+                    intro.append(duration(sum(self.seconds(p[2]) for p in parts if p[0] == chapter)))
+            if kind == "heading":
+                value = re.sub(r"^Chapter \d+:?\s*", "", value)
+                if not cfg["Chapter titles"]:
+                    value = ""
+            if value and (kind != "notes" or cfg["Author notes"]):
+                break
+            index += 1
+        else:
+            self.playing = False
+            if self.book.finished:
+                self.record.update(status="Completed", completed=dt.date.today().isoformat())
+            if cfg["Announce latest chapter"]:
+                ui.message("Latest chapter reached")
+            self.dirty = True
+            return
+        self.record["status"] = "Reading"
+        self.playing = True
+        token = self.token
+        def advance():
+            if self.alive and self.playing and token == self.token:
+                self.play(index+1, True)
+        note = self.visit(index)
+        speech.speak([RateCommand(offset=cfg["rate"]), PitchCommand(offset=cfg["pitch"]),
+                      ". ".join(filter(None, intro + [note, value])),
+                      CallbackCommand(lambda: wx.CallAfter(advance))])
+
+    def ready(self):
+        if self.key:
+            return True
+        ui.message("No active work")
+        return False
+
+    @script(gesture="kb:NVDA+pause", description="Play or pause")
+    def script_play(self, gesture):
+        if self.playing:
+            self.stop()
+        elif self.ready():
+            self.play(self.record["pos"])
+
+    @script(gestures=["kb:NVDA+shift+rightArrow", "kb:NVDA+shift+leftArrow"], description="Skip")
+    def script_skip(self, gesture):
+        if not self.ready():
+            return
+        self.stop()
+        direction = 1 if gesture.mainKeyName.lower() == "rightarrow" else -1
+        i = self.record["pos"]
+        left = self.settings["skip"]
+        while left > 0 and 0 <= i + direction < len(self.book.parts):
+            i += direction
+            left -= self.seconds(self.book.parts[i][2])
+        self.play(i)
+
+    @script(gesture="kb:NVDA+shift+t", description="Sleep timer")
+    def script_timer(self, gesture):
+        self.deadline = 0 if self.deadline else time.monotonic()+1800
+        ui.message("30 minutes" if self.deadline else "Timer off")
+
+    @script(gestures=["kb:NVDA+leftArrow", "kb:NVDA+rightArrow"], description="Adjust timer")
+    def script_adjust(self, gesture):
+        if not self.deadline:
+            gesture.send()
+            return
+        self.deadline += 300 if gesture.mainKeyName.lower() == "rightarrow" else -300
+        ui.message(duration(max(0, self.deadline-time.monotonic())))
+
+    def dialog(self, title):
+        d = wx.Dialog(gui.mainFrame, title=title, style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        d.SetSizer(wx.BoxSizer(wx.VERTICAL))
+        return d
+
+    def button(self, d, label, action):
+        b = wx.Button(d, label=label)
+        d.Sizer.Add(b, 0, wx.ALL, 5)
+        def click(event):
+            d.EndModal(wx.ID_OK)
+            wx.CallAfter(action)
+        b.Bind(wx.EVT_BUTTON, click)
+        return b
+
+    def show(self, d):
+        d.Fit()
+        gui.mainFrame.prePopup()
+        try:
+            d.ShowModal()
+        finally:
+            d.Destroy()
+            gui.mainFrame.postPopup()
+
+    def choose(self, title, rows, action, delete=None):
+        if not rows:
+            ui.message("No items")
+            return
+        d = self.dialog(title)
+        box = wx.ListBox(d, choices=[label for label, key in rows], size=(520, 300))
+        box.SetSelection(0)
+        d.Sizer.Add(box, 1, wx.EXPAND)
+        def selected(fn):
+            key = rows[box.Selection][1]
+            d.EndModal(wx.ID_OK)
+            wx.CallAfter(fn, key)
+        box.Bind(wx.EVT_LISTBOX_DCLICK, lambda e: selected(action))
+        b = wx.Button(d, label="Open")
+        b.SetDefault()
+        b.Bind(wx.EVT_BUTTON, lambda e: selected(action))
+        d.Sizer.Add(b)
+        if delete:
+            remove = wx.Button(d, label="Delete")
+            remove.Bind(wx.EVT_BUTTON, lambda e: selected(delete))
+            d.Sizer.Add(remove)
+        self.show(d)
+
+    def configure(self, event):
+        d = self.dialog("Fanfic settings")
+        controls = {}
+        for key in OPTIONS:
+            c = wx.CheckBox(d, label=key)
+            c.Value = self.settings[key]
+            controls[key] = c
+            d.Sizer.Add(c)
+        for key, low, high in (("skip", 1, 300), ("rate", -50, 50), ("pitch", -50, 50)):
+            d.Sizer.Add(wx.StaticText(d, label=key))
+            c = wx.SpinCtrl(d, min=low, max=high, initial=self.settings[key], name=key)
+            controls[key] = c
+            d.Sizer.Add(c)
+        def apply():
+            self.settings.update({key: c.Value for key, c in controls.items()})
+            self.dirty = True
+        self.button(d, "Save", apply)
+        self.show(d)
+
+    def openWork(self, key, update=False):
+        self.stop()
+        self.pending = key
+        def start(book):
+            if key != self.pending or key not in self.library:
+                return
+            self.activate(key, book)
+            r = self.record
+            if update:
+                chapter = r.pop("update", 1)
+                r["pos"] = next((i for i, p in enumerate(book.parts) if p[0] == chapter), 0)
+            elif r["status"] == "Completed":
+                r["rereads"] += 1
+                r.update(pos=0, status="Reading")
+            self.play(r["pos"])
+        self.load(key, start)
+
+    def delete(self, key):
+        if key == self.pending:
+            self.stop()
+            self.key = None
+        self.library.pop(key, None)
+        self.dirty = True
+
+    def listing(self, title, include, delete=None):
+        rows = [(r["title"] + ", " + r["status"], k)
+                for k, r in sorted(self.library.items(), key=lambda x: x[1]["accessed"], reverse=True) if include(r)]
+        self.choose(title, rows, lambda k: self.openWork(k, title == "Updates"), delete)
+
+    def resume(self, event):
+        self.listing("Continue reading", lambda r: r["status"] == "Reading")
+
+    @script(gesture="kb:NVDA+h", description="Reading history")
+    def script_history(self, gesture):
+        wx.CallAfter(self.listing, "Reading history", lambda r: True, self.delete)
+
+    @script(gesture="kb:NVDA+i", description="Recent updates")
+    def script_updates(self, gesture):
+        wx.CallAfter(self.listing, "Updates", lambda r: r.get("update"))
+
+    @script(gesture="kb:NVDA+e", description="Toggle subscription")
+    def script_subscribe(self, gesture):
+        if self.ready():
+            r = self.record
+            if r["finished"] and not r.get("subscribe"):
+                ui.message("Work finished")
+                return
+            r["subscribe"] = not r.get("subscribe")
+            self.dirty = True
+            ui.message("Subscribed" if r["subscribe"] else "Unsubscribed")
+
+    def jump(self, index):
+        self.stop()
+        self.play(index)
+
+    @script(gesture="kb:NVDA+control+j", description="Resume work")
+    def script_jump(self, gesture):
+        if self.ready():
+            self.jump(self.record["pos"])
+
+    def prompt(self, title, label, action):
+        d = self.dialog(title)
+        field = wx.TextCtrl(d, size=(400, -1), name=title)
+        d.Sizer.Add(field)
+        result = []
+        self.button(d, label, lambda: action(result[0])).SetDefault()
+        field.Bind(wx.EVT_TEXT, lambda e: result.__setitem__(0, field.Value))
+        result.append("")
+        self.show(d)
+
+    @script(gesture="kb:NVDA+f3", description="Mark position or list marks")
+    def script_mark(self, gesture):
+        if not self.ready():
+            return
+        marks = self.record["marks"]
+        pos = str(self.record["pos"])
+        if getLastScriptRepeatCount():
+            if hasattr(self, "markTimer"):
+                self.markTimer.Stop()
+            rows = [(f"{int(i)+1} {note}", int(i)) for i, note in marks.items() if int(i)<len(self.book.parts)]
+            wx.CallAfter(self.choose, "Marks", sorted(rows, key=lambda x: x[1]), self.jump)
+        else:
+            def mark(note):
+                marks[pos] = note
+                self.dirty = True
+            self.markTimer = wx.CallLater(550, self.prompt, "Note", "Mark", mark)
+
+    @script(gesture="kb:NVDA+control+f", description="Search work")
+    def script_search(self, gesture):
+        if self.ready():
+            def search(query):
+                rows = [(f"{ch}. {body[:120]}", i) for i, (ch, _, body) in enumerate(self.book.parts)
+                        if query and query.casefold() in body.casefold()]
+                self.choose("Results", rows, self.jump)
+            wx.CallAfter(self.prompt, "Search work", "Search", search)
+
+    def progress(self):
+        times = [self.seconds(p[2]) for p in self.book.parts]
+        total = sum(times) or 1
+        read = total if self.record["status"] == "Completed" else sum(times[:self.record["pos"]])
+        return f"{duration(total-read)} left, {duration(read)} of {duration(total)} read, {round(read*100/total)} percent"
+
+    @script(gesture="kb:NVDA+shift+p", description="Reading progress")
+    def script_progress(self, gesture):
+        if self.ready():
+            ui.message(self.progress())
+
+    @script(gesture="kb:NVDA+control+shift+s", description="Reading stats")
+    def script_stats(self, gesture):
+        wx.CallAfter(self.stats)
+
+    def stats(self):
+        d = self.dialog("Reading stats")
+        self.button(d, "Stats for this work", self.individual)
+        self.button(d, "Overall stats", self.overall)
+        if self.key:
+            def abandon():
+                self.stop()
+                self.record["status"] = "Abandoned"
+                self.dirty = True
+            self.button(d, "Abandon work", abandon)
+        self.show(d)
+
+    def individual(self):
+        if self.ready():
+            r = self.record
+            gui.messageBox("\n".join([r["title"], self.progress(), duration(r["seconds"])] +
+                [f"{k} {r.get(k, '-')}" for k in ("chapter", "words", "start", "completed", "accessed", "rereads")]), "Stats for this work")
+
+    def overall(self):
+        from collections import Counter
+        records = list(self.library.values())
+        seconds = sum(r["seconds"] for r in records)
+        words = sum(r["words"] for r in records)
+        completed = [r for r in records if r.get("completed")]
+        lines = [f"Words {words}", f"Chapters {sum(len(r['chapters']) for r in records)}",
+                 f"Started {len(records)}", f"Completed {len(completed)}", duration(seconds),
+                 f"Average session {duration(seconds/max(1,self.data.get('sessions',0)))}",
+                 f"Words per minute {round(words*60/max(1,seconds))}",
+                 "Longest completed " + max(completed, key=lambda r:r["words"], default={"title":"-"})["title"]]
+        today = dt.date.today()
+        for name, start in (("Today", today), ("Week", today-dt.timedelta(days=today.weekday())),
+                            ("Month", today.replace(day=1)), ("Year", today.replace(month=1,day=1))):
+            lines.append(f"{name} {sum(n for day,n in self.days.items() if day>=start.isoformat())}")
+        streak = 0
+        while (today-dt.timedelta(days=streak)).isoformat() in self.days:
+            streak += 1
+        lines.append(f"Streak {streak}")
+        lines.append(f"Abandoned {sum(r['status']=='Abandoned' for r in records)}")
+        if records:
+            pct = round(100*sum(r["finished"] for r in records)/len(records))
+            lines.append(f"Finished works {pct} percent, unfinished {100-pct} percent")
+            for key in records[0]["tags"]:
+                counts = Counter(v for r in records for v in r["tags"][key])
+                lines.append(key + " " + ", ".join(f"{v} {n}" for v,n in counts.most_common(5)))
+        gui.messageBox("\n".join(lines), "Overall stats")
+
+
+    def visible(self, key):
+        try:
+            info = self.browser.makeTextInfo(textInfos.POSITION_ALL)
+            lines = [" ".join(line.split()) for line in info.text.splitlines() if line.strip()]
+            start = next(i for i, line in enumerate(lines) if line == "Chapter Text")
+            end = next((i for i in range(start+1, len(lines)) if lines[i] in
+                        ("Actions", "Kudos", "Comments", "Chapter Management", "Notes:")), None)
+            if not end:
+                return
+            book = Work()
+            book.title = self.browser.rootNVDAObject.name
+            book.chapter = 1
+            book.parts = [(1, "body", line) for line in lines[start+1:end]]
+            if book.parts and self.pending == key:
+                self.activate(key, book)
+        except Exception:
+            return

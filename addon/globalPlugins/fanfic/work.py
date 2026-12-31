@@ -56,7 +56,7 @@ class Work(HTMLParser):
             return
         _, kind, _, chunks = self.stack.pop()
         value = " ".join("".join(chunks).split())
-        if self.stack:
+        if self.stack and not (kind in ("body", "notes") and tag in ("p", "li", "blockquote", "div")):
             self.stack[-1][3].append(value + (" " if tag in ("p", "div") else ""))
         if not value:
             return
