@@ -21,7 +21,7 @@ class Work(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag in "img input link meta hr source wbr area base col embed param track".split():
             return
-        if tag == "br":
+        if tag in ("br", "wbr"):
             self.handle_data(" ")
             return
         a = dict(attrs)
@@ -46,7 +46,7 @@ class Work(HTMLParser):
                 kind = "body" if self.chapter or any(x[2] == "chapters" for x in self.stack) else ""
             if kind == "body":
                 self.chapter = self.chapter or 1
-        if tag == "h3" and "landmark" in classes:
+        if tag in ("h3", "h4") and "landmark" in classes:
             kind = ""
         self.stack.append((tag, kind, a.get("id"), []))
 
@@ -60,7 +60,7 @@ class Work(HTMLParser):
         _, kind, _, chunks = self.stack.pop()
         value = " ".join("".join(chunks).split())
         if self.stack and not (kind in ("body", "notes") and tag in ("p", "li", "blockquote", "div")):
-            self.stack[-1][3].append(value + (" " if tag in ("p", "div") else ""))
+            self.stack[-1][3].append("".join(chunks) + (" " if tag in ("p", "div") else ""))
         if not value:
             return
         if kind in FIELDS and tag == "a":
@@ -97,3 +97,49 @@ def fetch(key, metadata=False):
         raise ValueError("Work unavailable. Check AO3 access.")
     return work
 
+
+def fromBrowser(text, title):
+    """Read AO3 landmarks exposed by the browser's browse-mode buffer."""
+    work = Work()
+    work.title = title
+    work.restricted = True
+    inside = False
+    chapter = 1
+    heading = None
+    for raw in text.splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        label = line.rstrip(":").casefold()
+        match = re.fullmatch(r"Chapter (\d+)(?::\s*(.*))?", line, re.I)
+        if match:
+            chapter = int(match[1])
+            heading = line
+            inside = False
+            continue
+        if label in ("chapter text", "work text"):
+            inside = True
+            if heading:
+                work.parts.append((chapter, "heading", heading))
+                heading = None
+            continue
+        if label in ("chapter management", "chapter notes", "notes", "end notes", "work end notes",
+                     "chapter end notes", "chapter summary", "chapter actions", "work actions"):
+            inside = False
+            continue
+        if label in ("actions", "kudos", "comments", "comment actions", "post comment", "add comment",
+                     "footer", "work navigation", "chapter navigation") or line.startswith("Comments ("):
+            if work.parts:
+                break
+            continue
+        if inside:
+            work.chapter = chapter
+            work.parts.append((chapter, "body", line))
+        elif not work.parts:
+            count = re.fullmatch(r"Chapters:?\s*(\d+)/([\d?]+)", line, re.I)
+            if count:
+                work.published = int(count[1])
+                work.finished = count[1] == count[2]
+    if not any(kind == "body" for _, kind, _ in work.parts):
+        raise ValueError("No chapter text in browse mode")
+    return work

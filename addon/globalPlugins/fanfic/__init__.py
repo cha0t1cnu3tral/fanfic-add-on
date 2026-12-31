@@ -4,6 +4,8 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from logHandler import log
 
 import api
 import globalPluginHandler
@@ -17,7 +19,7 @@ from scriptHandler import script, getLastScriptRepeatCount
 from speech.commands import CallbackCommand, RateCommand, PitchCommand
 from .browser import page
 from .history import History
-from .work import Work, fetch
+from .work import fetch, fromBrowser
 from synthDriverHandler import getSynth
 from .timing import Estimate, capture, features
 
@@ -62,6 +64,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.checking = set()
         self.timer = wx.CallLater(1000, self.tick)
         self.dialogOpen = False
+        self.loadError = "Work unavailable"
         self.retryAt = 0
         self.pageID = None
         self.request = 0
@@ -112,23 +115,41 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         def run():
             try:
                 book = fetch(key)
-                book.timings = [features(value) for _, _, value in book.parts]
-            except Exception as error:
-                book = None
-            wx.CallAfter(done, book)
+            except HTTPError as error:
+                reason = f"AO3 returned HTTP {error.code}"
+            except (URLError, TimeoutError, OSError):
+                reason = "AO3 connection failed"
+            except ValueError:
+                reason = "No readable text in AO3 response"
+            except Exception:
+                log.exception("Fanfic Reader: work loading failed")
+                reason = "Work parsing failed"
+            else:
+                self.prepare(book)
+                wx.CallAfter(done, book, "")
+                return
+            wx.CallAfter(done, None, reason)
 
-        def done(book):
+        def done(book, reason):
             if not self.alive:
                 return
             if book:
                 action(book)
             elif browserFallback and self.pending == key and not self.key and not self.pinned and not self.suppressed:
                 self.retryAt = time.monotonic() + 30
+                self.loadError = reason
                 self.visible(key)
             elif not quiet:
-                ui.message("Work unavailable")
+                ui.message(reason)
 
         self.network.submit(run)
+
+    @staticmethod
+    def prepare(book):
+        try:
+            book.timings = [features(value) for _, _, value in book.parts]
+        except Exception:
+            log.exception("Fanfic Reader: timing analysis unavailable")
 
     def tick(self):
         if not self.alive:
@@ -405,7 +426,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             if self.retryAt == float("inf"):
                 ui.message("Loading work")
             else:
-                ui.message("Work unavailable. Check AO3 access")
+                ui.message(self.loadError)
         else:
             ui.message("No active work")
         return False
@@ -734,20 +755,36 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 
     def visible(self, key):
+        # Only NVDA's main thread may access the browse buffer.
+        browser = self.browser
         try:
-            info = self.browser.makeTextInfo(textInfos.POSITION_ALL)
-            lines = [" ".join(line.split()) for line in info.text.splitlines() if line.strip()]
-            start = next(i for i, line in enumerate(lines) if line.rstrip(":").casefold() == "chapter text")
-            end = next((i for i in range(start+1, len(lines)) if lines[i] in
-                        ("Actions", "Kudos", "Comments", "Chapter Management", "Notes:")), None)
-            if end is None:
-                end = len(lines)
-            book = Work()
-            book.restricted = True
-            book.title = self.browser.rootNVDAObject.name
-            book.chapter = 1
-            book.parts = [(1, "body", line) for line in lines[start+1:end]]
-            if book.parts and self.pending == key:
-                self.activate(key, book)
+            text = browser.makeTextInfo(textInfos.POSITION_ALL).text
+            title = browser.rootNVDAObject.name or key
         except Exception:
+            self.loadError += ". Browser text unavailable"
             return
+        self.retryAt = float("inf")
+
+        def parse():
+            try:
+                book = fromBrowser(text, title)
+                self.prepare(book)
+            except ValueError:
+                book = None
+            except Exception:
+                log.exception("Fanfic Reader: browser parsing failed")
+                book = None
+            wx.CallAfter(done, book)
+
+        def done(book):
+            if not self.alive or self.pinned or self.pending != key or self.suppressed or self.key:
+                return
+            if self.browser is not browser:
+                self.retryAt = 0
+            elif book:
+                self.activate(key, book)
+            else:
+                self.retryAt = time.monotonic() + 30
+                self.loadError += ". Open the chapter text in browse mode"
+
+        self.network.submit(parse)
