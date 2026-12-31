@@ -15,6 +15,7 @@ import ui
 import wx
 from scriptHandler import script, getLastScriptRepeatCount
 from speech.commands import CallbackCommand, RateCommand, PitchCommand
+from .browser import page
 from .history import History
 from .work import Work, fetch
 from synthDriverHandler import getSynth
@@ -61,6 +62,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.checking = set()
         self.timer = wx.CallLater(1000, self.tick)
         self.dialogOpen = False
+        self.retryAt = 0
+        self.pageID = None
         self.request = 0
         self.pinned = False
         self.suppressed = None
@@ -119,7 +122,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 return
             if book:
                 action(book)
-            elif browserFallback and not self.suppressed and self.pending == key and not self.key and hasattr(self, "browser"):
+            elif browserFallback and self.pending == key and not self.key and not self.pinned and not self.suppressed:
+                self.retryAt = time.monotonic() + 30
                 self.visible(key)
             elif not quiet:
                 ui.message("Work unavailable")
@@ -194,30 +198,44 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if self.pinned:
             return
         try:
-            obj = api.getFocusObject().treeInterceptor
-            root = obj.rootNVDAObject
-            url = getattr(obj, "documentURL", None) or root.value
-            match = re.match(r"https?://archiveofourown\.org/works/(\d+)(?:/chapters/(\d+))?(?:[/?#]|$)", url or "")
-            if not match:
-                self.suppressed = self.pending = self.key = None
-                return
-            key, chapter = match.groups()
-            if key == self.suppressed:
-                return
-            self.suppressed = None
-            caret = obj.makeTextInfo(textInfos.POSITION_CARET)
-            line = caret.copy()
+            obj, location = page(api.getFocusObject(), api.getFocusAncestors())
+        except Exception:
+            return
+        if not location:
+            if self.pending or self.suppressed:
+                self.pending = self.key = self.pageID = self.suppressed = None
+                self.browser = None
+            return
+        key, chapter = location
+        if key == self.suppressed:
+            return
+        self.suppressed = None
+        self.browser = obj
+        changed = self.pageID != location
+        self.pageID = location
+        if key != self.pending or (changed and getattr(self.book, "restricted", False)):
+            self.pending = key
+            self.key = None
+            self.retryAt = 0
+        if self.key != key:
+            if self.retryAt and self.retryAt != float("inf") and changed:
+                self.retryAt = 0
+            if time.monotonic() >= self.retryAt:
+                self.retryAt = float("inf")
+                def loaded(book):
+                    if self.pending == key and not self.pinned and not self.suppressed:
+                        self.activate(key, book)
+                self.load(key, loaded, True, browserFallback=True)
+            return
+
+        # The URL identifies the work even when the focus is on a link or form.
+        try:
+            line = obj.makeTextInfo(textInfos.POSITION_CARET)
             line.expand(textInfos.UNIT_LINE)
             value = " ".join(line.text.split())
         except Exception:
             return
-        if key != self.pending:
-            self.pending = key
-            self.key = None
-            self.browser = obj
-            self.load(key, lambda book: self.activate(key, book) if self.pending == key and not self.pinned and not self.suppressed else None, True, browserFallback=True)
-            return
-        if self.key != key or not value:
+        if not value:
             return
         if self.record["status"] == "Abandoned":
             return
@@ -379,9 +397,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                       CallbackCommand(lambda: wx.CallAfter(advance, time.monotonic()))])
 
     def ready(self):
+        if not self.playing and not self.pinned and not self.dialogOpen:
+            self.observe()
         if self.key:
             return True
-        ui.message("No active work")
+        if self.pending and not self.suppressed:
+            if self.retryAt == float("inf"):
+                ui.message("Loading work")
+            else:
+                ui.message("Work unavailable. Check AO3 access")
+        else:
+            ui.message("No active work")
         return False
 
     @script(gesture="kb:NVDA+pause", description="Play or pause")
@@ -711,11 +737,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         try:
             info = self.browser.makeTextInfo(textInfos.POSITION_ALL)
             lines = [" ".join(line.split()) for line in info.text.splitlines() if line.strip()]
-            start = next(i for i, line in enumerate(lines) if line == "Chapter Text")
+            start = next(i for i, line in enumerate(lines) if line.rstrip(":").casefold() == "chapter text")
             end = next((i for i in range(start+1, len(lines)) if lines[i] in
                         ("Actions", "Kudos", "Comments", "Chapter Management", "Notes:")), None)
-            if not end:
-                return
+            if end is None:
+                end = len(lines)
             book = Work()
             book.restricted = True
             book.title = self.browser.rootNVDAObject.name
