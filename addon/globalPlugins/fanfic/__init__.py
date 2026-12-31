@@ -16,6 +16,8 @@ import wx
 from scriptHandler import script, getLastScriptRepeatCount
 from speech.commands import CallbackCommand, RateCommand, PitchCommand
 from .work import Work, fetch
+from synthDriverHandler import getSynth
+from .timing import Estimate, capture
 
 OPTIONS = {
     "Chapter numbers": True, "Chapter titles": True, "Author notes": True,
@@ -48,6 +50,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.library = self.data.setdefault("works", {})
         self.settings = self.data.setdefault("settings", dict(OPTIONS, skip=15, rate=0, pitch=0))
         self.days = self.data.setdefault("days", {})
+        self.profiles = self.data.setdefault("speechTiming", {})
+        self.sample = None
+        self.pauseHook = getattr(speech, "post_speechPaused", None)
+        if self.pauseHook is not None:
+            self.pauseHook.register(self.invalidate)
         self.timer = wx.CallLater(1000, self.tick)
         self.items = []
         for label, action in (("Continue reading", self.resume), ("Fanfic settings", self.configure)):
@@ -63,6 +70,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         tmp.replace(self.path)
 
     def terminate(self):
+        if self.pauseHook is not None:
+            self.pauseHook.unregister(self.invalidate)
         self.alive = False
         self.timer.Stop()
         if hasattr(self, "markTimer"):
@@ -196,17 +205,30 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         return r["marks"].get(str(index), "")
 
     def stop(self):
+        self.invalidate()
         self.token += 1
         if self.playing:
             self.playing = False
             speech.cancelSpeech()
 
-    def seconds(self, value):
-        return (len(value.split()) * .29 + len(value) * .008 + len(re.findall(r"[.,!?;:]", value)) * .12) / (1 + self.settings["rate"]/100)
+    def invalidate(self, **kwargs):
+        self.sample = None
+
+    def estimate(self):
+        return Estimate(self.profiles, capture(getSynth(), self.settings))
+
+    def spokenPart(self, part):
+        _, kind, value = part
+        if kind == "notes" and not self.settings["Author notes"]:
+            return ""
+        if kind == "heading":
+            return re.sub(r"^Chapter \d+:?\s*", "", value) if self.settings["Chapter titles"] else ""
+        return value
 
     def play(self, index, boundary=False):
         parts = self.book.parts
         cfg = self.settings
+        estimate = self.estimate()
         intro = []
         while index < len(parts):
             chapter, kind, value = parts[index]
@@ -222,16 +244,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     if cfg["Work summary"]:
                         intro.append(self.book.summary)
                     if cfg["Work time"]:
-                        intro.append(duration(sum(self.seconds(p[2]) for p in parts)))
+                        intro.append(duration(sum(estimate.seconds(self.spokenPart(p)) for p in parts)))
                 if cfg["Chapter numbers"]:
                     intro.append(f"Chapter {chapter}")
                 if cfg["Chapter time"]:
-                    intro.append(duration(sum(self.seconds(p[2]) for p in parts if p[0] == chapter)))
-            if kind == "heading":
-                value = re.sub(r"^Chapter \d+:?\s*", "", value)
-                if not cfg["Chapter titles"]:
-                    value = ""
-            if value and (kind != "notes" or cfg["Author notes"]):
+                    intro.append(duration(sum(estimate.seconds(self.spokenPart(p)) for p in parts if p[0] == chapter)))
+            value = self.spokenPart(parts[index])
+            if value:
                 break
             index += 1
         else:
@@ -245,13 +264,24 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.record["status"] = "Reading"
         self.playing = True
         token = self.token
-        def advance():
+        spoken = ". ".join(filter(None, intro + [self.visit(index), value]))
+        sample = object()
+        self.sample = sample
+        started = None
+        def begin():
+            nonlocal started
+            if self.sample is sample:
+                started = time.monotonic()
+        def advance(end):
             if self.alive and self.playing and token == self.token:
+                if started is not None and self.sample is sample and self.estimate().profile == estimate.profile:
+                    if estimate.learn(spoken, end - started):
+                        self.dirty = True
+                self.invalidate()
                 self.play(index+1, True)
-        note = self.visit(index)
         speech.speak([RateCommand(offset=cfg["rate"]), PitchCommand(offset=cfg["pitch"]),
-                      ". ".join(filter(None, intro + [note, value])),
-                      CallbackCommand(lambda: wx.CallAfter(advance))])
+                      CallbackCommand(begin), spoken,
+                      CallbackCommand(lambda: wx.CallAfter(advance, time.monotonic()))])
 
     def ready(self):
         if self.key:
@@ -274,9 +304,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         direction = 1 if gesture.mainKeyName.lower() == "rightarrow" else -1
         i = self.record["pos"]
         left = self.settings["skip"]
+        estimate = self.estimate()
         while left > 0 and 0 <= i + direction < len(self.book.parts):
             i += direction
-            left -= self.seconds(self.book.parts[i][2])
+            left -= estimate.seconds(self.spokenPart(self.book.parts[i]))
         self.play(i)
 
     @script(gesture="kb:NVDA+shift+t", description="Sleep timer")
@@ -454,7 +485,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             wx.CallAfter(self.prompt, "Search work", "Search", search)
 
     def progress(self):
-        times = [self.seconds(p[2]) for p in self.book.parts]
+        estimate = self.estimate()
+        times = [estimate.seconds(self.spokenPart(p)) for p in self.book.parts]
         total = sum(times) or 1
         read = total if self.record["status"] == "Completed" else sum(times[:self.record["pos"]])
         return f"{duration(total-read)} left, {duration(read)} of {duration(total)} read, {round(read*100/total)} percent"
