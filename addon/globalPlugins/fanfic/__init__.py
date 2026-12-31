@@ -17,7 +17,7 @@ from scriptHandler import script, getLastScriptRepeatCount
 from speech.commands import CallbackCommand, RateCommand, PitchCommand
 from .work import Work, fetch
 from synthDriverHandler import getSynth
-from .timing import Estimate, capture
+from .timing import Estimate, capture, features
 
 OPTIONS = {
     "Chapter numbers": True, "Chapter titles": True, "Author notes": True,
@@ -87,6 +87,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         def run():
             try:
                 book = fetch(key)
+                book.timings = [features(value) for _, _, value in book.parts]
             except Exception as error:
                 book = None
             wx.CallAfter(done, book)
@@ -217,6 +218,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
     def estimate(self):
         return Estimate(self.profiles, capture(getSynth(), self.settings))
 
+    def partTime(self, estimate, index):
+        part = self.book.parts[index]
+        if part[1] == "body" and hasattr(self.book, "timings"):
+            return estimate.predict(self.book.timings[index])
+        return estimate.seconds(self.spokenPart(part))
+
     def spokenPart(self, part):
         _, kind, value = part
         if kind == "notes" and not self.settings["Author notes"]:
@@ -244,11 +251,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     if cfg["Work summary"]:
                         intro.append(self.book.summary)
                     if cfg["Work time"]:
-                        intro.append(duration(sum(estimate.seconds(self.spokenPart(p)) for p in parts)))
+                        intro.append(duration(sum(self.partTime(estimate, i) for i in range(len(parts)))))
                 if cfg["Chapter numbers"]:
                     intro.append(f"Chapter {chapter}")
                 if cfg["Chapter time"]:
-                    intro.append(duration(sum(estimate.seconds(self.spokenPart(p)) for p in parts if p[0] == chapter)))
+                    intro.append(duration(sum(self.partTime(estimate, i) for i, p in enumerate(parts) if p[0] == chapter)))
             value = self.spokenPart(parts[index])
             if value:
                 break
@@ -307,7 +314,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         estimate = self.estimate()
         while left > 0 and 0 <= i + direction < len(self.book.parts):
             i += direction
-            left -= estimate.seconds(self.spokenPart(self.book.parts[i]))
+            left -= self.partTime(estimate, i)
         self.play(i)
 
     @script(gesture="kb:NVDA+shift+t", description="Sleep timer")
@@ -486,7 +493,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def progress(self):
         estimate = self.estimate()
-        times = [estimate.seconds(self.spokenPart(p)) for p in self.book.parts]
+        times = [self.partTime(estimate, i) for i in range(len(self.book.parts))]
         total = sum(times) or 1
         read = total if self.record["status"] == "Completed" else sum(times[:self.record["pos"]])
         return f"{duration(total-read)} left, {duration(read)} of {duration(total)} read, {round(read*100/total)} percent"

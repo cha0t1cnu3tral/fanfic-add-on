@@ -1,4 +1,6 @@
 import re
+from collections import Counter
+from hashlib import blake2s
 from dataclasses import dataclass
 
 
@@ -39,37 +41,82 @@ def capture(synth, settings):
                    int(rate), bool(read("rateBoost", False)), settings["rate"], settings["pitch"])
 
 
-def weight(value):
-    # Express long words and punctuation pauses in equivalent spoken words.
-    return .8 * len(value.split()) + .04 * len(value) + .35 * len(re.findall(r"[.,!?;:]", value))
+
+TOKENS = re.compile(r"\w+(?:['\u2019]\w+)*|\.{3,}|[!?]+|[^\w\s]")
+MAX_WORDS = 2000
+
+
+def features(value):
+    counts = Counter()
+    size = 0.
+    for token, n in Counter(TOKENS.findall(value.casefold())).items():
+        if token[0].isalnum() or token[0] == "_":
+            size += n * (.8 + .04 * len(token))
+            if len(token) <= 64:
+                # Keep word identities local without recording the original text.
+                key = blake2s(token.encode("utf8"), digest_size=8).hexdigest()
+                counts[key] += n
+        else:
+            size += n * (.35 if token[0] in ".!?,;:\u2026\u2014" else .04)
+            counts["p" + token[:3]] += n
+    return size, counts
 
 
 class Estimate:
     def __init__(self, profiles, profile):
         self.profiles = profiles
         self.profile = profile
-        self.unit = 60 / profile.wpm
-        previous = profiles.get(profile.key)
-        if previous:
-            self.unit = previous["unit"]
+        self.state = profiles.get(profile.key, {})
+        self.unit = self.state.get("unit", 60 / profile.wpm)
+        self.adjustments = self.state.get("adjustments", {})
+
+    def predict(self, sample):
+        size, counts = sample
+        correction = sum(self.adjustments.get(k, 0) * n for k, n in counts.items())
+        return max(.2 * size, size + correction) * self.unit
 
     def seconds(self, value):
-        return weight(value) * self.unit
+        return self.predict(features(value))
 
     def learn(self, value, elapsed):
-        size = weight(value)
-        if size < 8 or elapsed < .5:
+        sample = features(value)
+        size, counts = sample
+        if size < 5 or elapsed < .5 or not .02 <= elapsed / size <= 2:
             return False
-        measured = elapsed / size
-        if not .02 <= measured <= 2:
+        count = self.state.get("weight", 0)
+        expected = self.predict(sample)
+        if count >= 100 and not .4 <= elapsed / expected <= 2.5:
             return False
-        previous = self.profiles.get(self.profile.key, {})
-        count = previous.get("weight", 0)
-        if count >= 100 and not .4 <= measured / self.unit <= 2.5:
-            return False
-        # Limit the influence of a single paragraph and adapt to later changes.
-        sample = min(100, size)
-        alpha = sample / (20 + count + sample)
-        self.unit += alpha * (measured - self.unit)
-        self.profiles[self.profile.key] = {"weight": min(600, count + sample), "unit": self.unit}
+        # First learn the overall pace. Fit the residual to recurring tokens
+        # using normalized online regression, giving punctuation more weight.
+        error = (elapsed - expected) / self.unit
+        amount = min(100, size)
+        self.unit *= 1 + (amount / (20 + count + amount)) * error / size
+        if count >= 50:
+            frequencies = self.state.setdefault("frequency", {})
+            slots = self.state.setdefault("slots", {})
+            factors = {}
+            for key, n in counts.items():
+                punctuation = key.startswith("p")
+                if not punctuation and key not in frequencies:
+                    slot = str(int(key, 16) % MAX_WORDS)
+                    old = slots.get(slot)
+                    if old:
+                        frequencies[old] -= n
+                        if frequencies[old] > 0:
+                            continue
+                        del frequencies[old]
+                        self.adjustments.pop(old, None)
+                        factors.pop(old, None)
+                    slots[slot] = key
+                hits = frequencies[key] = min(1000, frequencies.get(key, 0) + n)
+                if punctuation or hits >= 4:
+                    factors[key] = n * (3 if punctuation else 1)
+            norm = 8 + sum(counts[k] * v for k, v in factors.items())
+            for key, factor in factors.items():
+                change = .15 * error * factor / norm
+                adjustment = self.adjustments.get(key, 0) + change
+                self.adjustments[key] = min(2, max(-.6, adjustment))
+        self.state.update(unit=self.unit, weight=min(600, count + amount), adjustments=self.adjustments)
+        self.profiles[self.profile.key] = self.state
         return True
