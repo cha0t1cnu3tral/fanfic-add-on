@@ -67,6 +67,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.timer = wx.CallLater(1000, self.tick)
         self.dialogOpen = False
         self.loadError = "Work unavailable"
+        self.browserRetries = 0
+        self.browserOnly = None
         self.retryAt = 0
         self.entireKey = None
         self.pageID = None
@@ -98,7 +100,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         ):
             item = self.menu.Append(wx.ID_ANY, label)
             self.menu.Bind(wx.EVT_MENU, lambda event, fn=action: wx.CallAfter(fn, None), item)
-        self.check = 0
+        self.check = time.monotonic() + 60
 
     def save(self):
         tmp = self.path.with_suffix(".tmp")
@@ -146,11 +148,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             if book:
                 action(book)
             elif browserFallback and self.pending == key and not self.key and not self.pinned and not self.suppressed:
-                self.retryAt = time.monotonic() + 30
+                self.browserOnly = key
                 self.loadError = reason
                 self.visible(key)
             elif not quiet:
-                ui.message(reason)
+                self.unavailableKey = key
+                ui.message(reason + ". Choose Open entire work in browser")
 
         if key in self.loading:
             self.loading[key].append(deliver)
@@ -170,7 +173,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             if book:
                 self.storeWork(key, book)
             elif refresh and allowSaved:
-                ui.message(reason + ". Opening saved copy")
+                ui.message("Checking saved copy")
                 self.disk.submit(lookup, reason)
                 return
             finish(book, reason)
@@ -179,7 +182,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             try:
                 book = fetch(key)
             except RateLimit:
-                reason = "AO3 requests paused. Try again later"
+                reason = "AO3 download temporarily unavailable"
             except HTTPError as error:
                 reason = f"AO3 returned HTTP {error.code}"
             except (URLError, TimeoutError, OSError):
@@ -200,6 +203,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 return
             if book or failure:
                 finish(book, failure)
+            elif browserFallback and self.pending == key and not self.pinned:
+                def usePage(visible):
+                    if not self.alive or self.loading.get(key) is not listeners:
+                        return
+                    if visible and not visible.partial:
+                        downloaded(visible, "")
+                    elif self.pending != key and len(listeners) == 1:
+                        finish(None, "")
+                    else:
+                        self.network.submit(run)
+                self.visible(key, usePage)
             else:
                 self.network.submit(run)
 
@@ -283,7 +297,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             ui.message("New chapter. " + r["title"])
 
     def entireWork(self, event):
-        key = self.key or self.pending
+        key = getattr(self, "unavailableKey", None) or self.key or self.pending
+        self.unavailableKey = None
         if not key or not key.isdecimal():
             ui.message("No active work")
             return
@@ -296,6 +311,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.request += 1
         self.pinned = False
         self.entireKey = key
+        self.browserRetries = 0
         self.waitedForFull = False
         self.suppressed = self.pending = self.key = None
 
@@ -340,13 +356,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.book = None
             self.pending = key
             self.key = None
+            self.browserRetries = 0
+            self.browserOnly = None
             self.retryAt = 0
         if self.key != key:
             if self.retryAt and self.retryAt != float("inf") and (changed or newBuffer):
                 self.retryAt = 0
             if time.monotonic() >= self.retryAt:
                 self.retryAt = float("inf")
-                if self.entireKey == key and not chapter:
+                if self.browserOnly == key or (self.entireKey == key and not chapter):
                     self.loadError = "Entire work unavailable"
                     self.visible(key)
                     return
@@ -381,6 +399,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def activate(self, key, book):
         self.stop()
+        self.unavailableKey = None
         self.key = self.pending = key
         self.book = book
         book.lastBody = max(i for i, part in enumerate(book.parts) if part[1] == "body")
@@ -747,6 +766,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.pinned = False
             self.suppressed = key
             self.pending = None
+        if getattr(self, "unavailableKey", None) == key:
+            self.unavailableKey = None
         self.loading.pop(key, None)
         self.disk.submit(self.cache.delete, key)
         self.library.pop(key, None)
@@ -916,14 +937,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         gui.messageBox("\n".join(lines), "Overall stats")
 
 
-    def visible(self, key):
+    def retryBrowser(self):
+        self.browserRetries += 1
+        self.retryAt = time.monotonic() + min(30, 2 ** min(5, self.browserRetries))
+        self.loadError = "Chapter text unavailable. Open Entire Work in your browser"
+
+    def visible(self, key, callback=None):
         # Only NVDA's main thread may access the browse buffer.
         browser = self.browser
         try:
             text = browser.makeTextInfo(textInfos.POSITION_ALL).text
             title = browser.rootNVDAObject.name or key
         except Exception:
-            self.loadError += ". Browser text unavailable"
+            if callback:
+                callback(None)
+            else:
+                self.retryBrowser()
             return
         self.retryAt = float("inf")
 
@@ -939,10 +968,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             wx.CallAfter(done, book)
 
         def done(book):
+            if callback:
+                callback(book if self.alive and self.browser is browser and self.pending == key else None)
+                return
             if not self.alive or self.pinned or self.pending != key or self.suppressed or self.key:
                 return
             if self.browser is not browser:
-                self.retryAt = 0
+                self.retryAt = time.monotonic() + 1
             elif book:
                 if book.partial and self.entireKey == key and not getattr(self, "waitedForFull", False):
                     self.waitedForFull = True
@@ -955,7 +987,6 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 if book.partial:
                     ui.message("Chapter only. Open entire work in browser")
             else:
-                self.retryAt = time.monotonic() + 300
-                self.loadError += ". Open the chapter text in browse mode"
+                self.retryBrowser()
 
         self.network.submit(parse)
