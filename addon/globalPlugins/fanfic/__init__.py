@@ -19,6 +19,7 @@ import wx
 from scriptHandler import script, getLastScriptRepeatCount
 from speech.commands import CallbackCommand, RateCommand, PitchCommand
 from .browser import page
+from .cache import WorkCache
 from .history import History
 from .work import RateLimit, fetch, fromBrowser
 from synthDriverHandler import getSynth
@@ -74,11 +75,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         self.suppressed = None
         self.session = 0
         self.network = ThreadPoolExecutor(2)
+        self.cache = WorkCache(self.path.parent / "fanficCache")
+        self.disk = ThreadPoolExecutor(1)
+        self.loading = {}
+        self.missingSince = None
         self.updatesPool = ThreadPoolExecutor(1)
         self.tools = gui.mainFrame.sysTrayIcon.toolsMenu
         self.menu = wx.Menu()
         self.menuItem = self.tools.AppendSubMenu(self.menu, "Fanfic Reader")
         for label, action in (
+            ("Refresh saved work", self.refreshWork),
             ("Open entire work in browser", self.entireWork),
             ("Reading history", self.script_history), ("Follow browser", self.follow), ("Continue reading", self.resume),
             ("Recent updates", self.script_updates), ("Toggle subscription", self.script_subscribe),
@@ -108,13 +114,67 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.markTimer.Stop()
         self.stop()
         self.tools.DestroyItem(self.menuItem)
+        self.disk.shutdown(wait=False)
         self.network.shutdown(wait=False, cancel_futures=True)
         self.updatesPool.shutdown(wait=False, cancel_futures=True)
         self.pool.submit(self.save)
         self.pool.shutdown(wait=False)
         super().terminate()
 
-    def load(self, key, action, quiet=False, browserFallback=False):
+    def storeWork(self, key, book):
+        def save():
+            try:
+                self.cache.write(key, book)
+            except OSError:
+                log.exception("Fanfic Reader: could not save work")
+        self.disk.submit(save)
+
+    def refreshWork(self, event):
+        key = self.key or self.pending
+        if not key or key not in self.library:
+            ui.message("No active work")
+            return
+        self.stop()
+        def refreshed(book):
+            if key == self.key or key == self.pending:
+                self.activate(key, book)
+                ui.message("Work refreshed")
+        self.load(key, refreshed, refresh=True)
+
+    def load(self, key, action, quiet=False, browserFallback=False, refresh=False, allowSaved=False):
+        def deliver(book, reason):
+            if book:
+                action(book)
+            elif browserFallback and self.pending == key and not self.key and not self.pinned and not self.suppressed:
+                self.retryAt = time.monotonic() + 30
+                self.loadError = reason
+                self.visible(key)
+            elif not quiet:
+                ui.message(reason)
+
+        if key in self.loading:
+            self.loading[key].append(deliver)
+            return
+        listeners = self.loading[key] = [deliver]
+
+        def finish(book, reason):
+            if not self.alive or self.loading.get(key) is not listeners:
+                return
+            del self.loading[key]
+            for callback in listeners:
+                callback(book, reason)
+
+        def downloaded(book, reason):
+            if not self.alive or self.loading.get(key) is not listeners:
+                return
+            if book:
+                self.storeWork(key, book)
+            elif refresh and allowSaved:
+                ui.message(reason + ". Opening saved copy")
+                self.disk.submit(lookup, reason)
+                return
+            finish(book, reason)
+
         def run():
             try:
                 book = fetch(key)
@@ -131,23 +191,32 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 reason = "Work parsing failed"
             else:
                 self.prepare(book)
-                wx.CallAfter(done, book, "")
+                wx.CallAfter(downloaded, book, "")
                 return
-            wx.CallAfter(done, None, reason)
+            wx.CallAfter(downloaded, None, reason)
 
-        def done(book, reason):
-            if not self.alive:
+        def cached(book, failure):
+            if not self.alive or self.loading.get(key) is not listeners:
                 return
-            if book:
-                action(book)
-            elif browserFallback and self.pending == key and not self.key and not self.pinned and not self.suppressed:
-                self.retryAt = time.monotonic() + 30
-                self.loadError = reason
-                self.visible(key)
-            elif not quiet:
-                ui.message(reason)
+            if book or failure:
+                finish(book, failure)
+            else:
+                self.network.submit(run)
 
-        self.network.submit(run)
+        def lookup(failure=""):
+            try:
+                book = self.cache.read(key)
+                if book:
+                    self.prepare(book)
+            except Exception:
+                log.exception("Fanfic Reader: saved work unavailable")
+                book = None
+            wx.CallAfter(cached, book, failure)
+
+        if refresh:
+            self.network.submit(run)
+        else:
+            self.disk.submit(lookup)
 
     @staticmethod
     def prepare(book):
@@ -246,14 +315,20 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         except Exception:
             return
         if not location:
+            if self.missingSince is None:
+                self.missingSince = time.monotonic()
+            if time.monotonic() - self.missingSince < 2:
+                return
             if self.pending or self.suppressed:
                 self.pending = self.key = self.pageID = self.suppressed = None
                 self.browser = None
             return
+        self.missingSince = None
         key, chapter = location
         if key == self.suppressed:
             return
         self.suppressed = None
+        newBuffer = getattr(self, "browser", None) is not obj
         self.browser = obj
         changed = self.pageID != location
         self.pageID = location
@@ -261,16 +336,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.entireKey = None
         if self.entireKey == key and chapter:
             return
-        if key != self.pending or (changed and getattr(self.book, "restricted", False)):
+        if key != self.pending or (changed and getattr(self.book, "partial", False)):
+            self.book = None
             self.pending = key
             self.key = None
             self.retryAt = 0
         if self.key != key:
-            if self.retryAt and self.retryAt != float("inf") and changed:
+            if self.retryAt and self.retryAt != float("inf") and (changed or newBuffer):
                 self.retryAt = 0
             if time.monotonic() >= self.retryAt:
                 self.retryAt = float("inf")
-                if (self.entireKey == key or self.library.get(key, {}).get("restricted")) and not chapter:
+                if self.entireKey == key and not chapter:
                     self.loadError = "Entire work unavailable"
                     self.visible(key)
                     return
@@ -334,7 +410,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         if not book.partial or "title" not in r:
             r["title"] = book.title or key
         if not book.partial or book.published:
-            r.update(count=book.published or book.chapter, finished=book.finished)
+            if not r.get("update") or book.chapter >= r.get("count", 0):
+                r.update(count=book.published or book.chapter, finished=book.finished)
         else:
             r.setdefault("finished", False)
             r["count"] = max(r.get("count", 0), book.chapter)
@@ -647,10 +724,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     r["rereads"] += 1
                 r.update(pos=0, status="Reading")
             self.play(r["pos"])
-        if key == self.key and getattr(self.book, "restricted", False):
+        if key == self.key and self.book and not update and not self.library[key].get("update"):
             start(self.book)
         else:
-            self.load(key, start)
+            self.load(key, start, refresh=bool(update or self.library[key].get("update")), allowSaved=True)
 
     def chapters(self, event):
         if not self.ready():
@@ -670,6 +747,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             self.pinned = False
             self.suppressed = key
             self.pending = None
+        self.loading.pop(key, None)
+        self.disk.submit(self.cache.delete, key)
         self.library.pop(key, None)
         self.dirty = True
 
@@ -870,6 +949,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                     self.retryAt = time.monotonic() + 3
                     return
                 self.entireKey = None
+                if not book.partial:
+                    self.storeWork(key, book)
                 self.activate(key, book)
                 if book.partial:
                     ui.message("Chapter only. Open entire work in browser")
